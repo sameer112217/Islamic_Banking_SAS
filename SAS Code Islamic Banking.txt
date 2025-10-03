@@ -1,0 +1,2555 @@
+Once dataset is created, typical preprocessing steps in SAS are:
+/* Step 1: Import dataset */
+libname credit '/folders/myfolders/islamic_risk';
+
+/* Step 2: Standardize formats */
+proc contents data=credit.islamic_portfolio;
+run;
+
+proc datasets lib=credit;
+    modify islamic_portfolio;
+    format default_flag best1.;
+    format income 8.;
+    format dpd_m1-dpd_m12 8.;
+quit;
+
+/* Step 3: Handle missing values */
+proc stdize data=credit.islamic_portfolio 
+            out=credit.islamic_portfolio_prep
+            reponly method=median;
+    var monthly_income collateral_value dpd_m1-dpd_m12;
+run;
+
+/* Step 4: Create derived flags */
+data credit.islamic_portfolio_prep;
+    set credit.islamic_portfolio_prep;
+    high_dpd_flag = (dpd_m3 >= 90 or dpd_m6 >= 90);
+    low_income_flag = (monthly_income < 3000);
+run;
+
+/* Step 5: Split data for modelling */
+proc surveyselect data=credit.islamic_portfolio_prep 
+                  out=credit.pd_dev_valid 
+                  samprate=0.7 outall;
+run;
+
+
+SAS Code
+/* =======================================================
+   STEP 0 — Safety Reset
+   ======================================================= */
+options obs=max nosyntaxcheck;
+proc datasets lib=work kill nolist; quit;
+
+/* =======================================================
+   STEP 1 — Master Dataset (CREDIT.ISLAMIC_BASE)
+   ======================================================= */
+data CREDIT.ISLAMIC_BASE;
+    set CREDIT.ISLAMIC_RAW;
+
+    /* Convert character dates → numeric */
+    contract_start_dt = input(contract_start_date, date9.);
+    contract_end_dt   = input(contract_end_date, date9.);
+    appraisal_dt      = input(appraisal_date, date9.);
+
+    /* Convert flags safely to numeric (0/1) */
+    array flagc {*} $ default_flag guarantee_flag secured_flag dpd30_flag;
+    array flagn {*}   default_flag_n guarantee_flag_n secured_flag_n dpd30_flag_n;
+
+    do i=1 to dim(flagc);
+        length _t $8;
+        _t = upcase(strip(coalescec(flagc{i}, "")));
+        flagn{i} = (_t in ('Y','YES','1','T','TRUE'));
+    end;
+
+    drop i _t default_flag guarantee_flag secured_flag dpd30_flag;
+    rename default_flag_n=default_flag
+           guarantee_flag_n=guarantee_flag
+           secured_flag_n  =secured_flag
+           dpd30_flag_n    =dpd30_flag;
+
+    /* Stage classification numeric helper */
+    if stage_classification='Stage1' then stage_num=1;
+    else if stage_classification='Stage2' then stage_num=2;
+    else if stage_classification='Stage3' then stage_num=3;
+run;
+
+proc contents data=CREDIT.ISLAMIC_BASE; run;
+
+/* =======================================================
+   STEP 2 — Quick Reduction (lighter, faster)
+   ======================================================= */
+
+/* Candidate numeric/categorical lists */
+proc contents data=CREDIT.ISLAMIC_BASE out=_vars(keep=name type) noprint; run;
+
+proc sql noprint;
+    select name into :CAND_NUM separated by ' '
+    from _vars where type=1 and upcase(name) not in ('CUST_ID','CONTRACT_ID');
+    select name into :CAND_CAT separated by ' '
+    from _vars where type=2;
+quit;
+
+/* Keep only numeric vars with ≤40% missing */
+proc means data=CREDIT.ISLAMIC_BASE n nmiss noprint;
+    var &CAND_NUM.;
+    output out=_miss;
+run;
+
+data _keepnum;
+    set _miss;
+    array v{*} &CAND_NUM.;
+    do i=1 to dim(v);
+        varname=vname(v{i});
+        if nmiss(v{i})/(_freq_) <=0.40 then output;
+    end;
+    keep varname;
+run;
+
+proc sql noprint;
+    select distinct varname into :NUM_KEEP separated by ' ' from _keepnum;
+quit;
+
+/* Reduced dataset */
+data CREDIT.ISLAMIC_REDUCED;
+    set CREDIT.ISLAMIC_BASE(keep=default_flag &NUM_KEEP. &CAND_CAT.);
+run;
+
+proc contents data=CREDIT.ISLAMIC_REDUCED; run;
+
+/* =======================================================
+   STEP 3 — Utility: auto-validate KEEP lists
+   ======================================================= */
+%macro keep_exist(data=, list=, out=);
+  %global &out.;
+  %local i v keep;
+  %let keep=;
+  %do i=1 %to %sysfunc(countw(&list.));
+    %let v=%scan(&list.,&i.);
+    %if %sysfunc(varnum(%sysfunc(open(&data.)),&v.))>0 %then %let keep=&keep. &v.;
+    %if %sysfunc(open(&data.))>0 %then %let _rc=%sysfunc(close(%sysfunc(open(&data.))));
+  %end;
+  %let &out.=&keep.;
+%mend;
+
+/* =======================================================
+   STEP 4 — Create the 5 Modeling Bases
+   ======================================================= */
+
+/* --- APP_BASE --- */
+%keep_exist(data=CREDIT.ISLAMIC_BASE,
+ list=age gender marital_status education_level employment_status employer_type
+      years_with_employer monthly_income family_size dependents_count
+      region nationality contract_type portfolio_type tenure_months currency
+      facility_type facility_limit loan_purpose profit_payment_frequency
+      variable_profit_flag grace_period_months repayment_structure
+      religious_approval_flag legal_doc_flag risk_grade_initial
+      bank_internal_rating risk_segment_initial contract_start_dt contract_end_dt
+      ltv_at_origination ltv_current collateral_type collateral_value
+      collateral_age_years collateral_haircut_pct collateral_liquidation_time_mont
+      collateral_location_risk appraisal_dt secured_flag guarantee_flag
+      guarantor_networth guarantor_income guarantor_relationship
+      guarantor_default_flag multiple_collateral_flag bureau_score bureau_bucket
+      bureau_dpd_flag bureau_loans_active bureau_total_exposure
+      murabaha_: ijara_: musharaka_: mudarabah_:,
+ out=APP_KEEP_OK);
+
+data CREDIT.APP_BASE;
+  set CREDIT.ISLAMIC_BASE(keep=&APP_KEEP_OK. default_flag);
+run;
+
+/* --- BEHAV_BASE --- */
+%keep_exist(data=CREDIT.ISLAMIC_BASE,
+ list=dpd_: roll_rate_: arrears_balance arrears_to_exposure_ratio ptp_flag
+      cheque_bounce_flag collection_contact_count missed_installments_count
+      on_time_payment_ratio installment_paid_ratio installment_variance
+      early_warning_flag risk_segment_current months_30plus months_60plus
+      months_90plus current_dpd last_dpd_change first_dpd_value
+      emi_stress_index days_to_default days_in_collection migration_flag
+      utilization_change_3m restructuring_date forborne_measure_type,
+ out=BEHAV_KEEP_OK);
+
+data CREDIT.BEHAV_BASE;
+  set CREDIT.ISLAMIC_BASE(keep=&BEHAV_KEEP_OK. default_flag);
+run;
+
+/* --- PD_BASE --- */
+data CREDIT.PD_BASE;
+  set CREDIT.ISLAMIC_REDUCED;
+run;
+
+/* --- LGD_BASE --- */
+%keep_exist(data=CREDIT.ISLAMIC_BASE,
+ list=&NUM_KEEP. &CAND_CAT.
+      lgd_observed recovery_amount collateral_sale_proceeds collateral_shortfall
+      write_off_flag writEoff_amount final_resolution_status
+      capital_charge expected_loss unexpected_loss provision_amount,
+ out=LGD_KEEP_OK);
+
+data CREDIT.LGD_BASE;
+  set CREDIT.ISLAMIC_BASE(keep=&LGD_KEEP_OK.);
+  if default_flag=1;
+run;
+
+/* --- EAD_BASE --- */
+%keep_exist(data=CREDIT.ISLAMIC_BASE,
+ list=&NUM_KEEP. &CAND_CAT.
+      ead_observed lgd_observed recovery_amount provision_amount,
+ out=EAD_KEEP_OK);
+
+data CREDIT.EAD_BASE;
+  set CREDIT.ISLAMIC_BASE(keep=&EAD_KEEP_OK.);
+  if default_flag=1;
+run;
+
+/* =======================================================
+   STEP 5 — Verify
+   ======================================================= */
+proc contents data=CREDIT.APP_BASE; run;
+proc contents data=CREDIT.BEHAV_BASE; run;
+proc contents data=CREDIT.PD_BASE; run;
+proc contents data=CREDIT.LGD_BASE; run;
+proc contents data=CREDIT.EAD_BASE; run;
+
+proc freq data=credit.pd_base;
+    tables gender marital_status education_level employment_status
+           region nationality govt_employee_flag has_credit_card_flag
+           zakat_paid_flag charity_donation_flag other_bank_loans_flag
+           other_bank_default_flag variable_profit_flag
+           regulatory_reporting_flag secured_flag guarantee_flag
+           ptp_flag cheque_bounce_flag legal_notice_flag skip_trace_flag
+           hardship_flag partial_payment_flag forbearance_flag
+           rescheduled_flag early_warning_flag pd_band bureau_bucket
+           risk_segment_initial risk_segment_current / nocum nopercent;
+run;
+
+/* Step 2: Identify numeric variables with very low variation (e.g., 95% same value) */
+
+proc means data=credit.pd_base n nmiss mean stddev min max;
+   var govt_employee_flag has_credit_card_flag charity_donation_flag
+       zakat_paid_flag secured_flag guarantee_flag ptp_flag
+       cheque_bounce_flag hardship_flag forbearance_flag
+       restructured_count default_flag early_warning_flag;
+run;
+
+
+proc means data=credit.pd_base n nmiss mean std min max;
+    var govt_employee_flag has_credit_card_flag charity_donation_flag
+        zakat_paid_flag secured_flag guarantee_flag ptp_flag
+        cheque_bounce_flag hardship_flag forbearance_flag
+        rescheduled_flag default_flag early_warning_flag;
+run;
+
+
+/* Step 1: View list of numeric variables */
+proc contents data=CREDIT.PD_BASE_STAGE3 out=var_list(keep=name type) noprint;
+run;
+
+proc print data=var_list;
+where type = 1; /* type = 1 means numeric */
+run;
+
+
+/* Step 1: Create a list of all numeric variables */
+proc contents data=CREDIT.PD_BASE_STAGE3 out=varlist(keep=name type) noprint;
+run;
+
+proc sql noprint;
+    select name into :num_vars separated by ' '
+    from varlist
+    where type = 1; /* Numeric */
+quit;
+
+/* Step 2: Run correlation matrix */
+proc corr data=CREDIT.PD_BASE_STAGE3 nosimple plots=matrix(histogram);
+    var &num_vars;
+run;
+
+
+%let drop_corr_vars = 
+   dpd_q3 
+   dpd_m10 
+   dpd_m11 
+   dpd_q4 
+   dpd_avg 
+   months_30plus 
+   months_60plus 
+   arrears_balance 
+   ltv_at_origination 
+   installment_variance 
+   emi_stress_index 
+   roll_rate_60_90 
+   dpd_trend;
+
+Code to Drop Correlated Variables
+data credit.pd_base_stage4;
+   set credit.pd_base_stage3;
+   drop 
+      dpd_q3 
+      dpd_m10 
+      dpd_m11 
+      dpd_q4 
+      dpd_avg 
+      months_30plus 
+      months_60plus 
+      arrears_balance 
+      ltv_at_origination 
+      installment_variance 
+      emi_stress_index 
+      roll_rate_60_90 
+      dpd_trend;
+run;
+
+
+
+data CREDIT.PD_BASE_STAGE4;
+    set CREDIT.PD_BASE_STAGE3;
+
+    /* Drop variables causing multicollinearity */
+    drop 
+        months_30plus
+        months_60plus
+        months_90plus
+        dpd_avg
+        on_time_payment_ratio
+        missed_installments_count
+        repayment_capacity_index   /* Or drop emi_stress_index, not both */
+        debt_to_income_ratio       /* Keep either debt_to_income_ratio or exposure_to_income_ratio */
+    ;
+run;
+
+
+/* Step 1: Get list of numeric variables */
+proc contents data=CREDIT.PD_BASE_STAGE4 out=var_list(keep=name type) noprint;
+run;
+
+proc sql noprint;
+    select name into :num_vars separated by ' '
+    from var_list
+    where type = 1 and upcase(name) ne 'DEFAULT_FLAG';  /* Exclude target */
+quit;
+
+/* Step 2: WOE / IV Macro */
+%macro woe_iv;
+
+%let var_count = %sysfunc(countw(&num_vars));
+data iv_summary; length variable $32. IV 8.; run;
+
+%do i = 1 %to &var_count;
+    %let var = %scan(&num_vars, &i);
+
+    proc rank data=CREDIT.PD_BASE_STAGE4 out=binned groups=10;
+        var &var;
+        ranks bin_&var;
+    run;
+
+    proc sql;
+        create table iv_&var as
+        select 
+            bin_&var as bin,
+            sum(default_flag) as bad,
+            count(*) - sum(default_flag) as good,
+            count(*) as total
+        from binned
+        group by bin_&var;
+    quit;
+
+    data iv_&var;
+        set iv_&var end=last;
+        retain total_good total_bad 0;
+        if _n_ = 1 then do;
+            total_good = sum(of good);
+            total_bad = sum(of bad);
+        end;
+        if total_good > 0 then pct_good = good / total_good; else pct_good = 0;
+        if total_bad > 0 then pct_bad = bad / total_bad; else pct_bad = 0;
+        if pct_good > 0 and pct_bad > 0 then 
+            woe = log(pct_good / pct_bad);
+        else 
+            woe = 0;
+        IV = (pct_good - pct_bad) * woe;
+    run;
+
+    proc sql noprint;
+        select sum(iv) into :iv_val from iv_&var;
+        insert into iv_summary set variable="&var", IV=&iv_val;
+    quit;
+
+%end;
+
+%mend woe_iv;
+
+%woe_iv
+
+Step 3: Sort IV Summary Table
+proc sort data=iv_summary out=iv_sorted;
+    by descending IV;
+run;
+
+proc print data=iv_sorted noobs label;
+    var variable IV;
+    title "WOE / IV Summary for CREDIT.PD_BASE_STAGE4";
+run;
+
+/* Keep only predictors with IV >= 0.02 */
+proc sql;
+    create table iv_selected as
+    select *
+    from iv_sorted
+    where IV >= 0.02;
+quit;
+
+/* Generate macro variable with final predictors */
+proc sql noprint;
+    select variable into :final_predictors separated by ' '
+    from iv_selected;
+quit;
+
+/* Create reduced dataset */
+data CREDIT.PD_BASE_REDUCED;
+    set CREDIT.PD_BASE_STAGE4(keep=default_flag &final_predictors);
+run;
+
+data CREDIT.PD_BASE_REDUCED;
+    set CREDIT.PD_BASE_STAGE4(keep=default_flag &final_predictors);
+run;
+
+proc surveyselect data=CREDIT.PD_BASE_REDUCED out=split seed=1049 samprate=0.7 outall;
+run;
+
+data CREDIT.TRAIN CREDIT.VALID;
+  set split;
+  if selected=1 then output CREDIT.TRAIN;
+  else output CREDIT.VALID;
+run;
+
+proc means data=CREDIT.TRAIN noprint;
+  var _numeric_;
+  output out=meds median=/ autoname;
+run;
+
+data CREDIT.TRAIN_IMP;
+  if _n_=1 then set meds;
+  set CREDIT.TRAIN;
+  if missing(bureau_score) then bureau_score = bureau_score_Median;
+  if missing(ltv_current)  then ltv_current  = ltv_current_Median;
+run;
+
+data CREDIT.VALID_IMP; set CREDIT.VALID; run;
+
+proc rank data=CREDIT.TRAIN_IMP out=b_dpd_max groups=10;
+  var dpd_max; ranks bin_dpd_max;
+run;
+
+proc sql;
+  create table woe_dpd_max as
+  select bin_dpd_max,
+         sum(default_flag) as bad,
+         count(*)-sum(default_flag) as good
+  from b_dpd_max
+  group by bin_dpd_max;
+quit;
+
+proc sql noprint; 
+  select sum(bad), sum(good) into :tot_b, :tot_g from woe_dpd_max; 
+quit;
+
+data woe_dpd_max;
+  set woe_dpd_max;
+  pct_bad  = bad  / &tot_b;
+  pct_good = good / &tot_g;
+  if pct_bad>0 and pct_good>0 then woe = log(pct_good/pct_bad);
+  else woe=0;
+run;
+
+Step 5 — Candidate Predictor Set
+Prioritized groups (with expected signs):
+•	Delinquency: dpd_max_WOE ↑ → ↑ PD
+•	Affordability: ltv_current_WOE ↑ → ↑ PD
+•	Repayment behavior: installment_paid_ratio_WOE ↑ → ↓ PD
+•	Bureau: bureau_score_WOE ↑ → ↓ PD
+•	Islamic compliance: zakat_paid_flag_WOE, charity_donation_flag_WOE (retain if stable and non-proxy).
+Step 6 — WoE creation (TRAIN) and application (VALID)
+/* ====== SAFETY RESET (if prior step set NOEXEC/OBS=0) ====== */
+options obs=max nosyntaxcheck;
+
+/* ====== CONFIG ====== */
+%let ds_trn = CREDIT.TRAIN_IMP;
+%let ds_vld = CREDIT.VALID_IMP;
+%let target = default_flag;
+%let bins   = 10;
+
+/* Numeric candidates for WoE (present in your PROC CONTENTS) */
+%let num_cand = ltv_current installment_paid_ratio
+                bureau_score income_to_installment_ratio behavioral_score;
+
+/* Optional binary flags (WoE only if they exist in the data) */
+%let bin_cand = zakat_paid_flag charity_donation_flag;
+
+/* Utility: does a variable exist? returns 1/0 */
+%macro var_exists(data=, var=);
+  %local dsid rc pos;
+  %let dsid = %sysfunc(open(&data));
+  %if &dsid %then %do;
+    %let pos  = %sysfunc(varnum(&dsid,&var));
+    %let rc   = %sysfunc(close(&dsid));
+    %if &pos > 0 %then 1;
+    %else 0;
+  %end;
+  %else 0;
+%mend;
+
+/* ====== 6.0 Create delinquency flag from dpd_max (stable replacement) ====== */
+data CREDIT.TRAIN_WOE;
+  set &ds_trn;
+  dpd90plus_flag = (dpd_max >= 90);
+run;
+
+data CREDIT.VALID_WOE;
+  set &ds_vld;
+  dpd90plus_flag = (dpd_max >= 90);
+run;
+
+/* ====== 6.1 WoE for NUMERIC variables (bins learned on TRAIN, frozen) ====== */
+data woe_iv_summary; length variable $32 iv 8.; stop; run;
+
+%macro woe_numeric_train_apply;
+  %local i v tmpb tmpm;
+  %let i = 1;
+  %do %while(%scan(&num_cand,&i,%str( )) ne );
+    %let v = %scan(&num_cand,&i,%str( ));
+    /* skip if var missing in TRAIN */
+    %if %var_exists(data=&ds_trn, var=&v) %then %do;
+
+      %let tmpb = b&i;  /* short names to avoid 32-char limit */
+      %let tmpm = m&i;
+
+      /* ---- (A) BIN ON TRAIN ---- */
+      proc rank data=CREDIT.TRAIN_WOE out=&tmpb groups=&bins;
+        var &v;
+        ranks bin_&v;
+      run;
+
+      /* Treat missing as its own bin (-1) */
+      data &tmpb;
+        set &tmpb;
+        if missing(&v) then bin_&v = -1;
+      run;
+
+      /* ---- (B) WoE + IV ON TRAIN BINS ---- */
+      proc sql;
+        create table woe_&i as
+        select bin_&v as bin,
+               sum(&target) as bad,
+               count(*)-sum(&target) as good,
+               count(*) as total
+        from &tmpb
+        group by bin_&v;
+      quit;
+
+      /* compute WoE + IV with safeguards */
+      data woe_&i;
+        set woe_&i;
+        retain tot_bad tot_good;
+        tot_bad  + bad;
+        tot_good + good;
+        if _n_=1 then call missing(tot_bad, tot_good);
+      run;
+
+      data woe_&i;
+        set woe_&i end=last;
+        if _n_=1 then do;
+          call symputx("totb&i", sum(bad));
+          call symputx("totg&i", sum(good));
+        end;
+        tot_bad  = symgetn("totb&i");
+        tot_good = symgetn("totg&i");
+        pct_bad  = bad  / max(tot_bad,  1e-12);
+        pct_good = good / max(tot_good, 1e-12);
+        if pct_bad>0 and pct_good>0 then woe = log(pct_good/pct_bad); else woe=0;
+        iv = (pct_good - pct_bad)*woe;
+      run;
+
+      proc sql noprint;
+        select sum(iv) into :iv&i from woe_&i;
+        insert into woe_iv_summary set variable="&v", iv=&&iv&i;
+      quit;
+
+      /* ---- (C) MERGE WoE BACK TO TRAIN (join on the binned table) ---- */
+      proc sql;
+        create table &tmpm as
+        select a.*, b.woe as &v._WOE
+        from &tmpb a
+        left join woe_&i b
+          on a.bin_&v = b.bin;
+      quit;
+
+      data CREDIT.TRAIN_WOE;
+        set &tmpm(drop=bin_&v);
+      run;
+
+      /* ---- (D) SAVE TRAIN CUTPOINTS TO APPLY ON VALID ---- */
+      ods select none;
+      proc univariate data=CREDIT.TRAIN_WOE noprint;
+        var &v;
+        output out=cuts_&i pctlpre=p_ pctlpts=10 20 30 40 50 60 70 80 90;
+      run;
+      ods select all;
+
+      data cuts_&i;
+        set cuts_&i; length var $32; var="&v";
+      run;
+
+      /* ---- (E) APPLY TRAIN BINS TO VALID + MAP TO SAME WoE ---- */
+      /* Read cutpoints into macro vars */
+      proc sql noprint;
+        select p_10, p_20, p_30, p_40, p_50, p_60, p_70, p_80, p_90
+          into :c10, :c20, :c30, :c40, :c50, :c60, :c70, :c80, :c90
+        from cuts_&i;
+      quit;
+
+      /* assign VALID bins using TRAIN cutpoints (missing -> -1) */
+      data CREDIT.VALID_WOE;
+        set CREDIT.VALID_WOE;
+        length bin_&v 8;
+        if missing(&v) then bin_&v = -1;
+        else if &v <=  &c10 then bin_&v = 0;
+        else if &v <=  &c20 then bin_&v = 1;
+        else if &v <=  &c30 then bin_&v = 2;
+        else if &v <=  &c40 then bin_&v = 3;
+        else if &v <=  &c50 then bin_&v = 4;
+        else if &v <=  &c60 then bin_&v = 5;
+        else if &v <=  &c70 then bin_&v = 6;
+        else if &v <=  &c80 then bin_&v = 7;
+        else if &v <=  &c90 then bin_&v = 8;
+        else bin_&v = 9;
+      run;
+
+      /* map VALID bins -> TRAIN WoE */
+      proc sql;
+        create table wmap_&i as
+        select bin, woe from woe_&i;
+      quit;
+
+      proc sql;
+        create table tmpv as
+        select a.*, b.woe as &v._WOE
+        from CREDIT.VALID_WOE a
+        left join wmap_&i b
+          on a.bin_&v = b.bin;
+      quit;
+
+      data CREDIT.VALID_WOE;
+        set tmpv(drop=bin_&v);
+      run;
+
+    %end; /* var exists */
+    %let i = %eval(&i+1);
+  %end;
+%mend;
+
+%woe_numeric_train_apply;
+
+/* ====== 6.2 WoE for BINARY flags (if present) ====== */
+%macro woe_binary_train_apply;
+  %local i v;
+  %let i = 1;
+  %do %while(%scan(&bin_cand,&i,%str( )) ne );
+    %let v = %scan(&bin_cand,&i,%str( ));
+    %if %var_exists(data=&ds_trn, var=&v) %then %do;
+
+      /* TRAIN: bad/good by 0/1 (+ missing as its own group) */
+      proc sql;
+        create table bw_&v as
+        select coalesce(&v, -1) as lvl,
+               sum(&target) as bad,
+               count(*)-sum(&target) as good
+        from CREDIT.TRAIN_WOE
+        group by calculated lvl;
+      quit;
+
+      data bw_&v;
+        set bw_&v;
+        retain tot_bad tot_good;
+        tot_bad  + bad;
+        tot_good + good;
+      run;
+
+      data bw_&v;
+        set bw_&v;
+        pct_bad  = bad  / max(tot_bad,  1e-12);
+        pct_good = good / max(tot_good, 1e-12);
+        if pct_bad>0 and pct_good>0 then woe = log(pct_good/pct_bad); else woe=0;
+        iv = (pct_good - pct_bad)*woe;
+      run;
+
+      proc sql noprint;
+        select sum(iv) into :iv_&v from bw_&v;
+        insert into woe_iv_summary set variable="&v", iv=&&iv_&v;
+      quit;
+
+      /* attach *_WOE to TRAIN */
+      proc sql;
+        create table t_&v as
+        select a.*, b.woe as &v._WOE
+        from CREDIT.TRAIN_WOE a
+        left join bw_&v b
+          on coalesce(a.&v,-1) = b.lvl;
+      quit;
+      data CREDIT.TRAIN_WOE; set t_&v; run;
+
+      /* attach *_WOE to VALID using the same TRAIN mapping */
+      proc sql;
+        create table v_&v as
+        select a.*, b.woe as &v._WOE
+        from CREDIT.VALID_WOE a
+        left join bw_&v b
+          on coalesce(a.&v,-1) = b.lvl;
+      quit;
+      data CREDIT.VALID_WOE; set v_&v; run;
+
+    %end;
+    %let i = %eval(&i+1);
+  %end;
+%mend;
+
+%woe_binary_train_apply;
+
+/* Review IV ranking (TRAIN-based) */
+proc sort data=woe_iv_summary out=woe_iv_sorted; by descending iv; run;
+proc print data=woe_iv_sorted; run;
+
+
+/* Create 90+ DPD flag for both TRAIN and VALID */
+data CREDIT.TRAIN_WOE;
+    set CREDIT.TRAIN_IMP;
+    dpd90plus_flag = (dpd_max >= 90);
+run;
+
+data CREDIT.VALID_WOE;
+    set CREDIT.VALID_IMP;
+    dpd90plus_flag = (dpd_max >= 90);
+run;
+
+6.2 /* ---------- SAFETY RESET ---------- */
+options obs=max nosyntaxcheck;
+
+/* ---------- CONFIG ---------- */
+%let ds_trn = CREDIT.TRAIN_IMP;
+%let ds_vld = CREDIT.VALID_IMP;
+%let target = default_flag;
+%let bins   = 10;
+
+/* Final candidate predictors to WoE (from your IV table) */
+%let num_cand = installment_paid_ratio ltv_current
+                income_to_installment_ratio behavioral_score bureau_score;
+
+/* Create the stable delinquency flag (dpd_max WoE excluded) */
+data CREDIT.TRAIN_WOE; set &ds_trn; dpd90plus_flag = (dpd_max >= 90); run;
+data CREDIT.VALID_WOE; set &ds_vld; dpd90plus_flag = (dpd_max >= 90); run;
+
+/* ---------- UTILS ---------- */
+%macro var_exists(data=, var=);
+  %local dsid rc pos;
+  %let dsid = %sysfunc(open(&data));
+  %if &dsid %then %do; %let pos=%sysfunc(varnum(&dsid,&var)); %let rc=%sysfunc(close(&dsid)); %end;
+  %sysfunc(ifc(%superq(pos)= or &pos=0,0,1))
+%mend;
+
+/* ---------- BUILD WOE ON TRAIN & SAVE CUTPOINTS ---------- */
+data woe_iv_summary; length variable $32 iv 8.; stop; run;
+
+%macro woe_on_train;
+  %local i v tmpB tmpM;
+  %let i=1;
+  %do %while(%scan(&num_cand,&i,%str( )) ne );
+    %let v=%scan(&num_cand,&i,%str( ));
+    %if %var_exists(data=&ds_trn, var=&v) %then %do;
+
+      %let tmpB = b&i;
+      %let tmpM = m&i;
+
+      /* Rank TRAIN into &bins groups; treat missing separately */
+      proc rank data=CREDIT.TRAIN_WOE out=&tmpB groups=&bins;
+        var &v; ranks bin_&v;
+      run;
+      data &tmpB; set &tmpB; if missing(&v) then bin_&v=-1; run;
+
+      /* Bad/Good by bin on TRAIN */
+      proc sql;
+        create table woe_&i as
+        select bin_&v as bin,
+               sum(&target) as bad,
+               count(*)-sum(&target) as good
+        from &tmpB
+        group by bin_&v;
+      quit;
+
+      /* Compute WOE & IV (TRAIN) */
+      data woe_&i;
+        set woe_&i end=last;
+        retain tot_bad tot_good;
+        tot_bad  + bad;
+        tot_good + good;
+        pct_bad  = bad  / max(tot_bad,  1e-12);
+        pct_good = good / max(tot_good, 1e-12);
+        if pct_bad>0 and pct_good>0 then woe=log(pct_good/pct_bad); else woe=0;
+        iv = (pct_good - pct_bad)*woe;
+      run;
+
+      proc sql noprint;
+        select sum(iv) into :iv&i from woe_&i;
+        insert into woe_iv_summary set variable="&v", iv=&&iv&i;
+      quit;
+
+      /* Attach *_WOE to TRAIN via bin join */
+      proc sql;
+        create table &tmpM as
+        select a.*, b.woe as &v._WOE
+        from &tmpB a left join woe_&i b
+          on a.bin_&v = b.bin;
+      quit;
+      data CREDIT.TRAIN_WOE; set &tmpM(drop=bin_&v); run;
+
+      /* Save TRAIN cutpoints for VALID application */
+      ods select none;
+      proc univariate data=CREDIT.TRAIN_WOE noprint;
+        var &v;
+        output out=cuts_&i pctlpre=p_ pctlpts=10 20 30 40 50 60 70 80 90;
+      run;
+      ods select all;
+      data cuts_&i; set cuts_&i; length var $32; var="&v"; run;
+
+    %end;
+    %let i=%eval(&i+1);
+  %end;
+%mend;
+
+%woe_on_train;
+
+/* ---------- APPLY SAME BINS & WOE TO VALID ---------- */
+%macro apply_to_valid;
+  %local i v;
+  %let i=1;
+  %do %while(%scan(&num_cand,&i,%str( )) ne );
+    %let v=%scan(&num_cand,&i,%str( ));
+
+    /* pull TRAIN cutpoints */
+    %if %sysfunc(exist(cuts_&i)) %then %do;
+      proc sql noprint;
+        select p_10, p_20, p_30, p_40, p_50, p_60, p_70, p_80, p_90
+          into :c10, :c20, :c30, :c40, :c50, :c60, :c70, :c80, :c90
+        from cuts_&i;
+      quit;
+
+      /* bin VALID with same boundaries; missing -> -1 */
+      data CREDIT.VALID_WOE;
+        set CREDIT.VALID_WOE;
+        length bin_&v 8;
+        if missing(&v) then bin_&v=-1;
+        else if &v <= &c10 then bin_&v=0;
+        else if &v <= &c20 then bin_&v=1;
+        else if &v <= &c30 then bin_&v=2;
+        else if &v <= &c40 then bin_&v=3;
+        else if &v <= &c50 then bin_&v=4;
+        else if &v <= &c60 then bin_&v=5;
+        else if &v <= &c70 then bin_&v=6;
+        else if &v <= &c80 then bin_&v=7;
+        else if &v <= &c90 then bin_&v=8;
+        else bin_&v=9;
+      run;
+
+      /* Map VALID bins -> TRAIN WOE */
+      proc sql;
+        create table wmap_&i as
+        select bin, woe from woe_&i;
+      quit;
+      proc sql;
+        create table tmpv as
+        select a.*, b.woe as &v._WOE
+        from CREDIT.VALID_WOE a
+        left join wmap_&i b
+          on a.bin_&v = b.bin;
+      quit;
+      data CREDIT.VALID_WOE; set tmpv(drop=bin_&v); run;
+    %end;
+
+    %let i=%eval(&i+1);
+  %end;
+%mend;
+
+%apply_to_valid;
+
+/* ---------- CHECK WE NOW HAVE MATCHING *_WOE IN BOTH DATASETS ---------- */
+/* proc contents data=CREDIT.TRAIN_WOE; run; */
+/* proc contents data=CREDIT.VALID_WOE; run; */
+
+/* ---------- LOGISTIC REGRESSION WITH WOE + 90+ FLAG ---------- */
+proc logistic data=CREDIT.TRAIN_WOE
+              plots(only)=(roc(id=prob) effect);
+  model default_flag(event='1') =
+      dpd90plus_flag
+      installment_paid_ratio_WOE
+      ltv_current_WOE
+      income_to_installment_ratio_WOE
+      behavioral_score_WOE
+      bureau_score_WOE
+  / lackfit clodds=wald rsquare outroc=roc_train;
+
+  score data=CREDIT.VALID_WOE
+        out=Scored_Valid
+        outroc=roc_valid;
+run;
+
+/* Optional quick decile check on VALID predictions (if p_1 exists in Scored_Valid) */
+/*
+proc rank data=Scored_Valid out=valid_dec groups=10; var p_1; ranks pd_dec; run;
+proc means data=valid_dec mean n; class pd_dec; var default_flag p_1; run;
+*/
+
+
+
+/***********************
+* STEP 8.2.1 — Score Train & Valid with the PD model to get raw_pd
+* (Refit quickly & save model for reproducibility)
+***********************/
+proc logistic data=CREDIT.TRAIN_WOE outmodel=PD_Model;
+    model default_flag(event='1') =
+        dpd90plus_flag
+        installment_paid_ratio_WOE
+        ltv_current_WOE
+        income_to_installment_ratio_WOE
+        behavioral_score_WOE
+        bureau_score_WOE;
+    /* Score TRAIN */
+    score data=CREDIT.TRAIN_WOE
+          out=Scored_Train(rename=(P_1=raw_pd));
+    /* Score VALID */
+    score data=CREDIT.VALID_WOE
+          out=Scored_Valid(rename=(P_1=raw_pd));
+run;
+
+/***********************
+* STEP 8.2.2 — Platt scaling (calibration) on TRAIN
+* Simple logistic: observed default ~ raw_pd
+***********************/
+proc logistic data=Scored_Train outmodel=Cal_Model;
+    model default_flag(event='1') = raw_pd;
+    /* Apply calibration to TRAIN (sanity check) */
+    score data=Scored_Train out=Train_Calibrated(rename=(P_1=calibrated_pd));
+    /* Apply calibration to VALID (true OOS check) */
+    score data=Scored_Valid out=Valid_Calibrated(rename=(P_1=calibrated_pd));
+run;
+
+/***********************
+* STEP 8.2.3 — Portfolio-level alignment
+***********************/
+title "Portfolio Mean PD vs Observed - TRAIN (Post-Calibration)";
+proc means data=Train_Calibrated mean;
+    var calibrated_pd default_flag;
+run;
+
+title "Portfolio Mean PD vs Observed - VALID (Post-Calibration)";
+proc means data=Valid_Calibrated mean;
+    var calibrated_pd default_flag;
+run;
+
+/***********************
+* STEP 8.2.4 — Decile calibration tables (Train & Valid)
+***********************/
+title "TRAIN Decile Calibration";
+proc rank data=Train_Calibrated out=Train_Dec groups=10;
+    var calibrated_pd; ranks pd_dec;  /* 0=lowest risk ... 9=highest */
+run;
+
+proc sql;
+  create table Train_Dec_Summary as
+  select pd_dec,
+         count(*)                        as n,
+         mean(calibrated_pd)             as pred_pd,
+         mean(default_flag)              as obs_pd
+  from Train_Dec
+  group by pd_dec
+  order by pd_dec;
+quit;
+
+proc print data=Train_Dec_Summary; format pred_pd obs_pd percent8.2; run;
+
+title "VALID Decile Calibration";
+proc rank data=Valid_Calibrated out=Valid_Dec groups=10;
+    var calibrated_pd; ranks pd_dec;
+run;
+
+proc sql;
+  create table Valid_Dec_Summary as
+  select pd_dec,
+         count(*)                        as n,
+         mean(calibrated_pd)             as pred_pd,
+         mean(default_flag)              as obs_pd
+  from Valid_Dec
+  group by pd_dec
+  order by pd_dec;
+quit;
+
+proc print data=Valid_Dec_Summary; format pred_pd obs_pd percent8.2; run;
+
+/***********************
+* (Optional) Re-check KS using calibrated probabilities
+***********************/
+title "KS on TRAIN (calibrated)";
+proc npar1way data=Train_Calibrated edf;
+    class default_flag;
+    var calibrated_pd;
+run;
+
+title "KS on VALID (calibrated)";
+proc npar1way data=Valid_Calibrated edf;
+    class default_flag;
+    var calibrated_pd;
+run;
+
+title;
+
+
+
+Step 9: Model Monitoring & Stability Testing
+ - Train → Save → Score → Monitor
+ - Uses calibrated_pd as score
+************************************************************/
+
+/* Step A: Train Logistic Model and Save */
+proc logistic data=CREDIT.TRAIN_WOE;
+    model default_flag(event='1') =
+        dpd90plus_flag
+        installment_paid_ratio_WOE
+        ltv_current_WOE
+        income_to_installment_ratio_WOE
+        behavioral_score_WOE
+        bureau_score_WOE;
+    output out=Scored_Train p=calibrated_pd;   /* Probabilities for DEV */
+    store out=PD_Model;                        /* Save trained model */
+run;
+
+/* Step B: Score VALID dataset using stored model */
+proc plm restore=PD_Model;
+    score data=CREDIT.VALID_WOE
+          out=Scored_Valid
+          predicted=calibrated_pd;             /* Probabilities for VALID */
+run;
+
+/************************************************************
+ Monitoring Macro
+************************************************************/
+%macro monitor_model(dev=, cur=, target=, bins=10);
+
+    %local scorevar;
+
+    /* Step 0: Detect score variable */
+    %let scorevar=;
+    proc contents data=&dev out=_vars noprint; run;
+
+    data _null_;
+        set _vars;
+        if upcase(name)="CALIBRATED_PD" then call symput("scorevar","calibrated_pd");
+        else if upcase(name)="P_1" then call symput("scorevar","P_1");
+    run;
+
+    %if &scorevar= %then %do;
+        %put ERROR: Neither CALIBRATED_PD nor P_1 found in dataset &dev;
+        %return;
+    %end;
+
+    %put NOTE: Using &scorevar as score variable.;
+
+    /********************************************
+     * 1. PSI between DEV and CUR
+    ********************************************/
+    proc rank data=&dev groups=&bins out=dev_b;
+        var &scorevar; ranks r_&scorevar;
+    run;
+
+    proc rank data=&cur groups=&bins out=cur_b;
+        var &scorevar; ranks r_&scorevar;
+    run;
+
+    proc sql;
+        create table psi as
+        select a.r_&scorevar as bin,
+               a.dev_n,
+               a.dev_n / (select sum(dev_n) from (
+                              select r_&scorevar, count(*) as dev_n
+                              from dev_b group by r_&scorevar)) as dev_pct,
+               b.cur_n,
+               b.cur_n / (select sum(cur_n) from (
+                              select r_&scorevar, count(*) as cur_n
+                              from cur_b group by r_&scorevar)) as cur_pct
+        from (select r_&scorevar, count(*) as dev_n from dev_b group by r_&scorevar) a
+        left join (select r_&scorevar, count(*) as cur_n from cur_b group by r_&scorevar) b
+        on a.r_&scorevar=b.r_&scorevar;
+    quit;
+
+    data psi;
+        set psi;
+        if dev_pct>0 and cur_pct>0 then psi_val=(cur_pct-dev_pct)*log(cur_pct/dev_pct);
+        else psi_val=0;
+    run;
+
+    proc sql;
+        select sum(psi_val) as PSI_Total from psi;
+    quit;
+
+    /********************************************
+     * 2. AUC & KS on CUR
+    ********************************************/
+    proc logistic data=&cur noprint;
+        model &target(event='1') = &scorevar;
+        output out=tmp_scored p=prob;
+    run;
+
+    proc npar1way data=tmp_scored edf;
+        class &target;
+        var prob;
+    run;
+
+    /********************************************
+     * 3. Decile Calibration on CUR
+    ********************************************/
+    proc rank data=tmp_scored groups=10 out=dec;
+        var prob; ranks decile;
+    run;
+
+    proc sql;
+        create table decile_summary as
+        select decile,
+               count(*) as n,
+               mean(prob) as pred_pd,
+               mean(&target) as obs_pd
+        from dec
+        group by decile
+        order by decile;
+    quit;
+
+    title "Decile Calibration on &cur";
+    proc print data=decile_summary; 
+        format pred_pd obs_pd percent8.2; 
+    run;
+    title;
+
+%mend;
+
+/* === Run Monitoring === */
+%monitor_model(dev=Scored_Train,
+               cur=Scored_Valid,
+               target=default_flag,
+               bins=10);
+
+
+data CREDIT.PD_BASE;
+    length cust_id $9 product_type $15; /* Correct length */
+    format cust_id $9.;                 /* Correct format to avoid truncation */
+    informat cust_id $9.;               /* Correct informat */
+
+    set CREDIT.PD_BASE;
+
+    /* Assign product_type */
+    if not missing(ijara_monthly_rent) then product_type = 'Ijara';
+    else if not missing(mudarabah_capital_amt) then product_type = 'Mudarabah';
+    else if not missing(murabaha_total_price) then product_type = 'Murabaha';
+    else product_type = 'Other';
+
+    /* Assign cust_id like CUST00001, CUST00002, ... */
+    cust_id = catt("CUST", put(_N_, z5.));
+run;
+
+/*-------------------------------------------------
+STEP 0: Prepare Base Dataset
+-------------------------------------------------*/
+data CREDIT.IJARA_BASE;
+    set CREDIT.PD_BASE;
+    where product_type = 'Ijara';
+run;
+
+/*-------------------------------------------------
+STEP 1: Select key variables
+-------------------------------------------------*/
+data CREDIT.IJARA_BASE_LIMITED;
+    set CREDIT.IJARA_BASE(keep=cust_id default_flag
+                                age monthly_income dpd_max
+                                installment_paid_ratio exposure_to_income_ratio);
+run;
+
+/*-------------------------------------------------
+STEP 2: Split into Train (70%) and Validation (30%)
+-------------------------------------------------*/
+proc surveyselect data=CREDIT.IJARA_BASE_LIMITED 
+                  out=CREDIT.IJARA_SAMPLED
+                  samprate=0.7 outall seed=2025;
+run;
+
+data CREDIT.IJARA_TRAIN CREDIT.IJARA_VALID;
+    set CREDIT.IJARA_SAMPLED;
+    if selected then output CREDIT.IJARA_TRAIN;
+    else output CREDIT.IJARA_VALID;
+run;
+
+/*-------------------------------------------------
+STEP 3: WOE Binning Macro (keeps names short)
+-------------------------------------------------*/
+%macro woe_binning(in_data=, out_woe=, target=, vars=);
+    %local i var;
+    %let i = 1;
+
+    data work.temp_in; set &in_data; run;
+
+    %do %while(%scan(&vars, &i) ne );
+        %let var = %scan(&vars, &i);
+
+        proc rank data=work.temp_in groups=5 out=work.bin_&i;
+            var &var;
+            ranks bin_&i;
+        run;
+
+        proc sort data=work.temp_in; by cust_id; run;
+        proc sort data=work.bin_&i; by cust_id; run;
+
+        data work.temp_in;
+            merge work.temp_in(in=a) work.bin_&i(keep=cust_id bin_&i);
+            by cust_id;
+            if a;
+        run;
+
+        proc sql;
+            create table work.woe_&i as
+            select bin_&i as bin,
+                   sum(&target) as bad,
+                   count(*) - sum(&target) as good
+            from work.temp_in
+            group by bin_&i;
+        quit;
+
+        proc sql noprint;
+            select sum(bad), sum(good)
+            into :tot_bad&i, :tot_good&i
+            from work.woe_&i;
+        quit;
+
+        data work.woe_&i;
+            set work.woe_&i;
+            pct_bad  = bad / &&tot_bad&i;
+            pct_good = good / &&tot_good&i;
+            if pct_bad>0 and pct_good>0 then woe = log(pct_good / pct_bad);
+            else woe = .;
+        run;
+
+        proc sql;
+            create table work.temp_in as
+            select a.*, b.woe as &var._woe
+            from work.temp_in a
+            left join work.woe_&i b
+            on a.bin_&i = b.bin;
+        quit;
+
+        %let i = %eval(&i + 1);
+    %end;
+
+    data &out_woe; set work.temp_in; run;
+%mend;
+
+/*-------------------------------------------------
+STEP 4: Apply WOE to Train & Validation
+-------------------------------------------------*/
+%woe_binning(in_data=CREDIT.IJARA_TRAIN,
+             out_woe=CREDIT.IJARA_TRAIN_WOE,
+             target=default_flag,
+             vars=age monthly_income dpd_max installment_paid_ratio exposure_to_income_ratio);
+
+%woe_binning(in_data=CREDIT.IJARA_VALID,
+             out_woe=CREDIT.IJARA_VALID_WOE,
+             target=default_flag,
+             vars=age monthly_income dpd_max installment_paid_ratio exposure_to_income_ratio);
+
+/*-------------------------------------------------
+STEP 5: Logistic Regression (Train)
+-------------------------------------------------*/
+proc logistic data=CREDIT.IJARA_TRAIN_WOE outmodel=CREDIT.IJARA_TRAIN_MODEL;
+    model default_flag(event='1') =
+        age_woe monthly_income_woe dpd_max_woe
+        installment_paid_ratio_woe exposure_to_income_ratio_woe;
+run;
+
+/*-------------------------------------------------
+STEP 6: Logistic Regression Score Scaling (300–900)
+-------------------------------------------------*/
+
+/* Define macro to score and scale */
+%macro add_scores(in=, out=);
+
+    /* 1. Score using the trained logistic model */
+    proc logistic inmodel=CREDIT.IJARA_TRAIN_MODEL;
+        score data=&in out=&out;
+    run;
+
+    /* 2. Create raw score from log-odds */
+    data &out;
+        set &out;
+
+        /* predicted probability */
+        pred_prob = P_1;
+        if pred_prob < 1e-6 then pred_prob = 1e-6;
+        if pred_prob > 1-1e-6 then pred_prob = 1-1e-6;
+
+        /* log-odds */
+        raw_score = log(pred_prob / (1 - pred_prob));
+    run;
+
+    /* 3. Get min/max raw_score for scaling */
+    proc sql noprint;
+        select min(raw_score), max(raw_score)
+        into :min_raw, :max_raw
+        from &out;
+    quit;
+
+    /* 4. Rescale raw_score to 300–900 */
+    data &out;
+        set &out;
+        score = 300 + ((raw_score - &min_raw) / (&max_raw - &min_raw)) * (900 - 300);
+        score = round(score);
+    run;
+
+%mend;
+
+/* Apply macro to Train and Validation sets */
+%add_scores(in=CREDIT.IJARA_TRAIN_WOE, out=CREDIT.IJARA_TRAIN_SCORE);
+%add_scores(in=CREDIT.IJARA_VALID_WOE, out=CREDIT.IJARA_VALID_SCORE);
+
+
+
+/*-------------------------------------------------
+STEP 7: Create Risk Buckets (High Risk / Medium Risk / Low Risk)
+-------------------------------------------------*/
+
+/* 1. Get 33rd and 66th percentiles of score */
+proc univariate data=CREDIT.IJARA_TRAIN_SCORE noprint;
+    var score;
+    output out=work.score_pctl pctlpts=33 66 pctlpre=p_;
+run;
+
+data _null_;
+    set work.score_pctl;
+    call symputx('cut33', p_33);
+    call symputx('cut66', p_66);
+run;
+
+/* 2. Assign buckets with full names */
+%macro bucket_risk(data=);
+    data &data;
+        set &data;
+        length risk_bucket $12;
+        if score >= &cut66 then risk_bucket = 'Low Risk';     /* safest */
+        else if score >= &cut33 then risk_bucket = 'Medium Risk';
+        else risk_bucket = 'High Risk';                       /* riskiest */
+    run;
+%mend;
+
+%bucket_risk(data=CREDIT.IJARA_TRAIN_SCORE);
+%bucket_risk(data=CREDIT.IJARA_VALID_SCORE);
+
+/*-------------------------------------------------
+STEP 8: Summaries for Reporting
+-------------------------------------------------*/
+
+/* Distribution of scores by bucket */
+proc sql;
+    create table CREDIT.IJARA_TRAIN_SUMMARY as
+    select risk_bucket,
+           count(*) as n,
+           min(score) as min_score,
+           max(score) as max_score,
+           mean(pred_prob) as avg_pd format=percent8.2
+    from CREDIT.IJARA_TRAIN_SCORE
+    group by risk_bucket
+    order by risk_bucket;
+
+    create table CREDIT.IJARA_VALID_SUMMARY as
+    select risk_bucket,
+           count(*) as n,
+           min(score) as min_score,
+           max(score) as max_score,
+           mean(pred_prob) as avg_pd format=percent8.2
+    from CREDIT.IJARA_VALID_SCORE
+    group by risk_bucket
+    order by risk_bucket;
+quit;
+
+/* Cross-tab of default_flag vs. risk bucket */
+proc freq data=CREDIT.IJARA_TRAIN_SCORE;
+    tables risk_bucket*default_flag;
+run;
+
+proc freq data=CREDIT.IJARA_VALID_SCORE;
+    tables risk_bucket*default_flag;
+run;
+
+/*=========================================
+   MUDARABAH PD MODEL + SCORING PIPELINE
+   (Train/Valid split, WOE, Logistic,
+    Score scaling, Risk Buckets, Summaries)
+=========================================*/
+
+/*--- 0) Filter base dataset for Mudarabah ---*/
+data CREDIT.MUDARABAH_BASE;
+  set CREDIT.PD_BASE;
+  where product_type = "Mudarabah";
+run;
+
+data CREDIT.MUDARABAH_BASE_LIMITED;
+  set CREDIT.MUDARABAH_BASE(keep=
+      cust_id default_flag
+      age monthly_income dpd_max
+      installment_paid_ratio exposure_to_income_ratio);
+run;
+
+/*--- 1) Train/Valid split (70/30) ---*/
+proc surveyselect data=CREDIT.MUDARABAH_BASE_LIMITED
+                  out=CREDIT.MUDARABAH_SAMPLED
+                  samprate=0.7 outall seed=2025;
+run;
+
+data CREDIT.MUDARABAH_TRAIN CREDIT.MUDARABAH_VALID;
+  set CREDIT.MUDARABAH_SAMPLED;
+  if selected then output CREDIT.MUDARABAH_TRAIN;
+  else            output CREDIT.MUDARABAH_VALID;
+run;
+
+/*--- 2) WOE Binning Macro ---*/
+%macro woe_binning(in_data=, out_woe=, target=, vars=);
+  %local i var;
+  %let i=1;
+
+  data temp_in; set &in_data; run;
+
+  %do %while(%scan(&vars,&i) ne );
+    %let var = %scan(&vars,&i);
+
+    /* numeric 5-bin rank */
+    proc rank data=temp_in groups=5 out=temp_in;
+      var &var;
+      ranks bin&i;
+    run;
+
+    /* bad/good counts */
+    proc sql;
+      create table woe&i as
+      select bin&i,
+             sum(&target) as bad,
+             count(*)-sum(&target) as good
+      from temp_in
+      group by bin&i;
+    quit;
+
+    /* totals */
+    proc sql noprint;
+      select sum(bad), sum(good)
+        into :tot_bad&i, :tot_good&i
+      from woe&i;
+    quit;
+
+    /* WOE */
+    data woe&i;
+      set woe&i;
+      pct_bad  = bad  / max(1e-9, &&tot_bad&i);
+      pct_good = good / max(1e-9, &&tot_good&i);
+      if pct_bad>0 and pct_good>0 then woe = log(pct_good/pct_bad);
+      else woe = 0;
+    run;
+
+    /* join back */
+    proc sql;
+      create table temp_in as
+      select a.*, b.woe as &var._woe
+      from temp_in a
+      left join woe&i b
+        on a.bin&i = b.bin&i;
+    quit;
+
+    %let i=%eval(&i+1);
+  %end;
+
+  data &out_woe;
+    set temp_in;
+    drop bin:;
+  run;
+%mend;
+
+/* Run WOE on Train and Valid */
+%let woe_vars = age monthly_income dpd_max installment_paid_ratio exposure_to_income_ratio;
+
+%woe_binning(in_data=CREDIT.MUDARABAH_TRAIN,
+             out_woe=CREDIT.MUDARABAH_TRAIN_WOE,
+             target=default_flag,
+             vars=&woe_vars);
+
+%woe_binning(in_data=CREDIT.MUDARABAH_VALID,
+             out_woe=CREDIT.MUDARABAH_VALID_WOE,
+             target=default_flag,
+             vars=&woe_vars);
+
+/*--- 3) Logistic Regression ---*/
+proc logistic data=CREDIT.MUDARABAH_TRAIN_WOE
+              outmodel=CREDIT.MUDARABAH_MODEL;
+  model default_flag(event='1') =
+        age_woe monthly_income_woe dpd_max_woe
+        installment_paid_ratio_woe exposure_to_income_ratio_woe;
+run;
+
+/*--- 4) Scoring & Scaling ---*/
+%macro score_and_scale(in=, out=, model=);
+  proc logistic inmodel=&model;
+    score data=&in out=&out;
+  run;
+
+  data &out;
+    set &out;
+    pred_prob = P_1;
+    if missing(pred_prob) then pred_prob = 1e-6;
+    pred_prob = max(1e-6, min(pred_prob, 1-1e-6));
+    raw_score = log(pred_prob/(1-pred_prob));
+  run;
+%mend;
+
+/* Score TRAIN first */
+%score_and_scale(in=CREDIT.MUDARABAH_TRAIN_WOE,
+                 out=CREDIT.MUDARABAH_TRAIN_SCORE,
+                 model=CREDIT.MUDARABAH_MODEL);
+
+/* Derive RS_LO and RS_HI globally */
+proc univariate data=CREDIT.MUDARABAH_TRAIN_SCORE noprint;
+  var raw_score;
+  output out=work._cap_ pctlpts=1 99 pctlpre=p_;
+run;
+
+data _null_;
+  set work._cap_;
+  call symputx('RS_LO', p_1);
+  call symputx('RS_HI', p_99);
+run;
+
+/* Clamp + scale TRAIN */
+data CREDIT.MUDARABAH_TRAIN_SCORE;
+  set CREDIT.MUDARABAH_TRAIN_SCORE;
+  raw_c = max(&RS_LO, min(raw_score, &RS_HI));
+  score = round(300 + 600 * ((raw_c - &RS_LO)/(&RS_HI - &RS_LO)));
+run;
+
+/* Score VALID using same RS_LO, RS_HI */
+%score_and_scale(in=CREDIT.MUDARABAH_VALID_WOE,
+                 out=CREDIT.MUDARABAH_VALID_SCORE,
+                 model=CREDIT.MUDARABAH_MODEL);
+
+data CREDIT.MUDARABAH_VALID_SCORE;
+  set CREDIT.MUDARABAH_VALID_SCORE;
+  raw_c = max(&RS_LO, min(raw_score, &RS_HI));
+  score = round(300 + 600 * ((raw_c - &RS_LO)/(&RS_HI - &RS_LO)));
+run;
+
+/*--- 5) Risk Buckets ---*/
+/* compute cutoffs from TRAIN scores */
+proc univariate data=CREDIT.MUDARABAH_TRAIN_SCORE noprint;
+  var score;
+  output out=work._cuts pctlpts=33 66 pctlpre=cut_;
+run;
+
+data _null_;
+  set work._cuts;
+  call symputx('CUT33', cut_33);
+  call symputx('CUT66', cut_66);
+run;
+
+%macro apply_buckets(dsn=);
+  data &dsn;
+    set &dsn;
+    length risk_bucket $12;
+    if      score >= &CUT66 then risk_bucket = "Low Risk";
+    else if score >= &CUT33 then risk_bucket = "Medium Risk";
+    else                        risk_bucket = "High Risk";
+  run;
+%mend;
+
+%apply_buckets(dsn=CREDIT.MUDARABAH_TRAIN_SCORE);
+%apply_buckets(dsn=CREDIT.MUDARABAH_VALID_SCORE);
+
+/*--- 6) Summaries ---*/
+proc sql;
+  create table CREDIT.MUDARABAH_TRAIN_SUMMARY as
+  select risk_bucket,
+         count(*) as n,
+         min(score) as min_score,
+         max(score) as max_score,
+         mean(pred_prob) as avg_pd format=percent8.2
+  from CREDIT.MUDARABAH_TRAIN_SCORE
+  group by risk_bucket;
+
+  create table CREDIT.MUDARABAH_VALID_SUMMARY as
+  select risk_bucket,
+         count(*) as n,
+         min(score) as min_score,
+         max(score) as max_score,
+         mean(pred_prob) as avg_pd format=percent8.2
+  from CREDIT.MUDARABAH_VALID_SCORE
+  group by risk_bucket;
+quit;
+
+/* Confusion tables */
+proc freq data=CREDIT.MUDARABAH_TRAIN_SCORE;
+  tables risk_bucket*default_flag / nopercent norow nocol;
+run;
+
+proc freq data=CREDIT.MUDARABAH_VALID_SCORE;
+  tables risk_bucket*default_flag / nopercent norow nocol;
+run;
+
+C) SAS Code – Murabaha Scorecard
+
+/*=========================================
+  MURABAHA PD SCORECARD – FULL PIPELINE
+  (Train/Valid split, WOE, Logistic, Score,
+   Risk Buckets, Summaries)
+=========================================*/
+
+/*--- 0) Filter base dataset for Murabaha ---*/
+data credit.murabaha_base;
+    set credit.pd_base;
+    where product_type = "Murabaha";
+run;
+
+/* keep only high-impact vars */
+data credit.murabaha_base_limited;
+    set credit.murabaha_base(keep=
+        cust_id default_flag
+        age monthly_income dpd_max
+        installment_paid_ratio exposure_to_income_ratio);
+run;
+
+/*--- 1) Train/Valid split (70/30) ---*/
+proc surveyselect data=credit.murabaha_base_limited
+                  out=credit.murabaha_sampled
+                  samprate=0.7 outall seed=2025;
+run;
+
+data credit.murabaha_train credit.murabaha_valid;
+    set credit.murabaha_sampled;
+    if selected then output credit.murabaha_train;
+    else            output credit.murabaha_valid;
+run;
+
+/*--- 2) WOE Binning Macro ---*/
+%macro woe_binning(in_data=, out_woe=, target=, vars=);
+    %local i var;
+    %let i=1;
+
+    data temp_in; set &in_data; run;
+
+    %do %while(%scan(&vars,&i) ne );
+        %let var = %scan(&vars,&i);
+
+        /* numeric 5-bin rank */
+        proc rank data=temp_in groups=5 out=temp_in;
+            var &var;
+            ranks bin&i;
+        run;
+
+        /* bad/good counts */
+        proc sql;
+            create table woe&i as
+            select bin&i,
+                   sum(&target) as bad,
+                   count(*)-sum(&target) as good
+            from temp_in
+            group by bin&i;
+        quit;
+
+        /* totals */
+        proc sql noprint;
+            select sum(bad), sum(good)
+              into :tot_bad&i, :tot_good&i
+            from woe&i;
+        quit;
+
+        /* WOE */
+        data woe&i;
+            set woe&i;
+            pct_bad  = bad  / max(1e-9, &&tot_bad&i);
+            pct_good = good / max(1e-9, &&tot_good&i);
+            if pct_bad>0 and pct_good>0 then woe = log(pct_good/pct_bad);
+            else woe = 0;
+        run;
+
+        /* join back */
+        proc sql;
+            create table temp_in as
+            select a.*, b.woe as &var._woe
+            from temp_in a
+            left join woe&i b
+              on a.bin&i = b.bin&i;
+        quit;
+
+        %let i=%eval(&i+1);
+    %end;
+
+    data &out_woe;
+        set temp_in;
+        drop bin:;
+    run;
+%mend;
+
+/* Run WOE on Train and Valid */
+%let woe_vars = age monthly_income dpd_max installment_paid_ratio exposure_to_income_ratio;
+
+%woe_binning(in_data=credit.murabaha_train,
+             out_woe=credit.murabaha_train_woe,
+             target=default_flag,
+             vars=&woe_vars);
+
+%woe_binning(in_data=credit.murabaha_valid,
+             out_woe=credit.murabaha_valid_woe,
+             target=default_flag,
+             vars=&woe_vars);
+
+/*--- 3) Logistic Regression ---*/
+proc logistic data=credit.murabaha_train_woe
+              outmodel=credit.murabaha_model;
+    model default_flag(event='1') =
+          age_woe monthly_income_woe dpd_max_woe
+          installment_paid_ratio_woe exposure_to_income_ratio_woe;
+run;
+
+/*--- 4) Scoring & Scaling Macro ---*/
+%macro score_and_scale(in=, out=, model=, p_lo=1, p_hi=99);
+    /* 1. Score to get predicted prob */
+    proc logistic inmodel=&model;
+        score data=&in out=&out;
+    run;
+
+    /* 2. Clean probability and log-odds */
+    data &out;
+        set &out;
+        pred_prob = P_1;
+        if missing(pred_prob) then pred_prob = 1e-6;
+        pred_prob = max(1e-6, min(pred_prob, 1-1e-6));
+        raw_score = log(pred_prob/(1-pred_prob));
+    run;
+
+    /* 3. Percentile caps only on TRAIN */
+    %if %index(%upcase(&in), TRAIN) %then %do;
+        proc univariate data=&out noprint;
+            var raw_score;
+            output out=work._cap_ pctlpts=&p_lo &p_hi pctlpre=p_;
+        run;
+
+        data _null_;
+            set work._cap_;
+            call symputx('RS_LO', p_&p_lo);
+            call symputx('RS_HI', p_&p_hi);
+        run;
+    %end;
+
+    /* 4. Clamp and scale */
+    data &out;
+        set &out;
+        raw_c = max(&RS_LO, min(raw_score, &RS_HI));
+        if &RS_HI = &RS_LO then score = 600;
+        else score = round(300 + 600 * ((raw_c - &RS_LO)/(&RS_HI - &RS_LO)));
+    run;
+%mend;
+
+/* Score Train first (set caps), then Valid */
+%score_and_scale(in=credit.murabaha_train_woe,
+                 out=credit.murabaha_train_score,
+                 model=credit.murabaha_model);
+
+%score_and_scale(in=credit.murabaha_valid_woe,
+                 out=credit.murabaha_valid_score,
+                 model=credit.murabaha_model);
+
+/*--- 5) Risk Buckets ---*/
+proc univariate data=credit.murabaha_train_score noprint;
+    var score;
+    output out=work._cuts pctlpts=33 66 pctlpre=cut_;
+run;
+
+data _null_;
+    set work._cuts;
+    call symputx('CUT33', cut_33);
+    call symputx('CUT66', cut_66);
+run;
+
+%macro apply_buckets(dsn=);
+    data &dsn;
+        set &dsn;
+        length risk_bucket $12;
+        if      score >= &CUT66 then risk_bucket = "Low Risk";     /* safest */
+        else if score >= &CUT33 then risk_bucket = "Medium Risk";
+        else                        risk_bucket = "High Risk";     /* riskiest */
+    run;
+%mend;
+
+%apply_buckets(dsn=credit.murabaha_train_score);
+%apply_buckets(dsn=credit.murabaha_valid_score);
+
+/*--- 6) Summaries & Confusion Tables ---*/
+proc sql;
+    create table credit.murabaha_train_summary as
+    select risk_bucket,
+           count(*) as n,
+           min(score) as min_score,
+           max(score) as max_score,
+           mean(pred_prob) as avg_pd format=percent8.2
+    from credit.murabaha_train_score
+    group by risk_bucket
+    order by risk_bucket;
+
+    create table credit.murabaha_valid_summary as
+    select risk_bucket,
+           count(*) as n,
+           min(score) as min_score,
+           max(score) as max_score,
+           mean(pred_prob) as avg_pd format=percent8.2
+    from credit.murabaha_valid_score
+    group by risk_bucket
+    order by risk_bucket;
+quit;
+
+proc freq data=credit.murabaha_train_score;
+    tables risk_bucket*default_flag / nopercent norow nocol;
+run;
+
+proc freq data=credit.murabaha_valid_score;
+    tables risk_bucket*default_flag / nopercent norow nocol;
+run;
+
+/* ---------------------------------------------
+   STEP 1: Combine Validation Datasets
+---------------------------------------------- */
+data CREDIT.VALIDATION_COMBINED;
+    set CREDIT.IJARA_VALID_SCORE 
+        CREDIT.MUDARABAH_VALID_SCORE 
+        CREDIT.MURABAHA_VALID_SCORE;
+    product = upcase(product);   /* Ensure consistency */
+    pd_score = score;            /* Standardize score variable */
+run;
+
+/* ---------------------------------------------
+   STEP 2: Sort the Combined Data by Product
+---------------------------------------------- */
+proc sort data=CREDIT.VALIDATION_COMBINED;
+    by product;
+run;
+
+/* ---------------------------------------------
+   STEP 3: Macro to Validate PD Scorecard
+---------------------------------------------- */
+%macro validate_pd_scorecard(data=, eventvar=default_flag, scorevar=pd_score);
+
+    /* ROC & AUC for each product */
+    ods graphics on;
+    proc logistic data=&data plots(only)=(roc);
+        by product;
+        model &eventvar(event='1') = &scorevar;
+        roc 'PD Score' &scorevar;
+        roccontrast reference='PD Score';
+    run;
+    ods graphics off;
+
+    /* KS and Decile-wise Analysis */
+    proc rank data=&data out=ranked_deciles groups=10;
+        by product;
+        var &scorevar;
+        ranks decile;
+    run;
+
+    proc sql;
+        create table decile_summary as
+        select product, decile,
+               count(*) as n,
+               sum(&eventvar) as defaults,
+               mean(&scorevar) as avg_score,
+               calculated defaults / calculated n as default_rate format=percent8.2
+        from ranked_deciles
+        group by product, decile
+        order by product, decile;
+    quit;
+
+    /* KS and Gini using PROC NPAR1WAY */
+    proc npar1way data=&data edf;
+        by product;
+        class &eventvar;
+        var &scorevar;
+    run;
+
+%mend;
+
+/* ---------------------------------------------
+   STEP 4: Call Macro for Combined Validation
+---------------------------------------------- */
+%validate_pd_scorecard(data=CREDIT.VALIDATION_COMBINED);
+
+
+/* ------------------------------------------------ */
+/* STEP 1: Assign Month Labels to Ijara Validation */
+/* ------------------------------------------------ */
+data CREDIT.IJARA_VALID_SCORE;
+    set CREDIT.IJARA_VALID_SCORE nobs=n;
+    if _n_ <= (n/2) then month = 202301;  /* Reference Period */
+    else month = 202308;                  /* Current Period */
+run;
+
+
+/* ------------------------------------------------ */
+/* STEP 2: PSI Calculation Macro Definition         */
+/* ------------------------------------------------ */
+%macro calculate_psi(
+    data=,           /* Input dataset */
+    scorevar=,       /* Score variable */
+    periodvar=,      /* Time period variable (numeric) */
+    ref_period=,     /* Reference value */
+    curr_period=,    /* Current value */
+    n_bins=10,       /* Number of bins */
+    out=psi_output   /* Output dataset */
+);
+
+/* 2.1 Rank reference period into deciles */
+proc rank data=&data(where=(&periodvar = &ref_period))
+          out=ref_binned groups=&n_bins;
+    var &scorevar;
+    ranks decile_bin;
+run;
+
+/* 2.2 Append deciles to full dataset */
+proc sql;
+    create table combined_binned as
+    select a.*, b.decile_bin
+    from &data a
+    left join ref_binned b
+        on a.&scorevar = b.&scorevar
+    where a.&periodvar in (&ref_period, &curr_period);
+quit;
+
+/* 2.3 Frequency counts */
+proc freq data=combined_binned noprint;
+    tables decile_bin*&periodvar / out=bin_counts;
+run;
+
+/* 2.4 Transpose to wide format */
+proc transpose data=bin_counts out=bin_freq prefix=p_;
+    by decile_bin;
+    id &periodvar;
+    var count;
+run;
+
+/* 2.5 Compute proportions and PSI for each bin */
+data &out;
+    set bin_freq;
+    rename decile_bin=bin;
+    ref_count = p_&ref_period;
+    curr_count = p_&curr_period;
+
+    /* Avoid divide-by-zero */
+    if ref_count = . then ref_count = 0.0001;
+    if curr_count = . then curr_count = 0.0001;
+
+    retain total_ref total_curr 0;
+    total_ref + ref_count;
+    total_curr + curr_count;
+run;
+
+data &out;
+    set &out;
+    retain total_ref total_curr;
+
+    pct_ref = ref_count / total_ref;
+    pct_curr = curr_count / total_curr;
+
+    /* Avoid log(0) issues */
+    if pct_ref = 0 then pct_ref = 0.0001;
+    if pct_curr = 0 then pct_curr = 0.0001;
+
+    psi_bin = (pct_ref - pct_curr) * log(pct_ref / pct_curr);
+run;
+
+/* 2.6 Total PSI Summary */
+proc sql;
+    create table psi_summary as
+    select sum(psi_bin) as total_psi format=8.4
+    from &out;
+quit;
+
+%mend;
+%calculate_psi(
+    data=CREDIT.IJARA_VALID_SCORE,
+    scorevar=pd_score,
+    periodvar=month,
+    ref_period=202301,
+    curr_period=202308,
+    n_bins=10,
+    out=psi_ijara_202308
+);
+
+
+/*===========================================================
+ Step 1 – Prepare LGD Development Dataset
+===========================================================*/
+data credit.lgd_dev2;
+    set credit.lgd_dev;
+
+    /* Collateral to exposure ratio */
+    if ead_observed > 0 then collateral_to_exposure_ratio = collateral_value / ead_observed;
+    else collateral_to_exposure_ratio = .;
+
+    /* Recovery rate */
+    if ead_observed > 0 then recovery_rate = recovery_amount / ead_observed;
+    else recovery_rate = .;
+
+    /* Contract type dummy flags */
+    contract_murabaha   = (contract_type = "Murabaha");
+    contract_ijara      = (contract_type = "Ijara");
+    contract_musharaka  = (contract_type = "Musharaka");
+    contract_mudarabah  = (contract_type = "Mudarabah");
+run;
+
+
+/*===========================================================
+ Step 2 – LGD Regression (Full Sample, Save Predictions)
+===========================================================*/
+proc reg data=credit.lgd_dev2;
+    model observed_lgd = collateral_to_exposure_ratio
+                         collateral_haircut_pct
+                         secured_flag
+                         guarantor_networth;
+    output out=credit.lgd_dev3 p=pred_lgd;   /* Save predictions */
+run;
+quit;
+
+
+/*===========================================================
+ Step 3 – Time to Recovery (Survival Model, Optional)
+===========================================================*/
+proc phreg data=credit.lgd_dev2;
+    model days_in_collection*write_off_flag(1) =
+          collateral_to_exposure_ratio
+          secured_flag
+          guarantor_networth
+          contract_murabaha contract_ijara contract_musharaka;
+run;
+quit;
+
+
+/*===========================================================
+ Step 4 – Validation (Train/Test Split, Regression)
+===========================================================*/
+proc surveyselect data=credit.lgd_dev2 out=lgd_split
+                  samprate=0.7 seed=2025 outall;
+run;
+
+/* Train on 70% sample */
+proc reg data=lgd_split(where=(selected=1));
+    model observed_lgd = collateral_to_exposure_ratio 
+                         collateral_haircut_pct 
+                         secured_flag 
+                         guarantor_networth;
+    output out=lgd_train p=pred_lgd;
+run;
+quit;
+
+/* Correlation between observed & predicted LGD */
+proc corr data=lgd_train;
+    var observed_lgd pred_lgd;
+run;
+
+
+/*===========================================================
+ Step 5 – Final ECL-Ready Dataset
+===========================================================*/
+data credit.ecl_base;
+    set credit.lgd_dev3;
+    /* Expected Credit Loss = PD × LGD × EAD */
+    expected_loss = pd_estimate * pred_lgd * ead_observed;
+run;
+/* Summarize Expected Loss by portfolio type */
+proc means data=credit.ecl_base mean sum;
+    class portfolio_type;
+    var expected_loss;
+run;
+
+
+data credit.ead_dev;
+    set credit.islamic_base;   /* Or replace with your raw dataset name */
+
+    /* Example derived fields */
+    ead_observed = ead_observed;  /* If available directly */
+    facility_limit = facility_limit;
+    exposure = exposure;
+    undrawn_amount = facility_limit - exposure;
+
+    /* Ratios */
+    ead_to_limit_ratio = ead_observed / facility_limit;
+    installment_to_limit_ratio = installment_paid_ratio / facility_limit;
+    utilization_change_3m = utilization_change_3m;
+run;
+
+proc contents data=credit.ead_dev;
+run;
+
+/*-----------------------------------------------------------
+ Step 1: Explore EAD distribution
+-----------------------------------------------------------*/
+proc means data=credit.ead_dev n mean std min p25 median p75 max;
+   var ead_observed ead_estimate facility_limit ead_to_limit_ratio;
+   class portfolio_type;
+run;
+
+/*-----------------------------------------------------------
+ Step 2: Train/Test Split
+-----------------------------------------------------------*/
+proc surveyselect data=credit.ead_dev
+                  out=ead_split
+                  seed=2025
+                  samprate=0.7
+                  outall;
+run;
+
+data credit.ead_train credit.ead_test;
+   set ead_split;
+   if selected=1 then output credit.ead_train;
+   else output credit.ead_test;
+run;
+
+/*-----------------------------------------------------------
+ Step 3: Create Dummy Variables
+ (Portfolio Type: Retail, SME | Contract Type: Murabaha, Ijara)
+-----------------------------------------------------------*/
+proc sql;
+   create table credit.ead_train2 as
+   select *,
+          (portfolio_type="Retail")   as portfolio_retail,
+          (portfolio_type="SME")      as portfolio_sme,
+          (contract_type="Murabaha")  as contract_murabaha,
+          (contract_type="Ijara")     as contract_ijara
+   from credit.ead_train;
+quit;
+
+/*-----------------------------------------------------------
+ Step 4: Regression Model for EAD Ratio
+-----------------------------------------------------------*/
+proc reg data=credit.ead_train2 outest=reg_out;
+   model ead_to_limit_ratio = utilization_change_3m
+                              installment_to_limit_ratio
+                              secured_flag
+                              portfolio_retail
+                              portfolio_sme
+                              contract_murabaha
+                              contract_ijara;
+   output out=ead_pred p=pred_ead_ratio r=residual;
+run;
+
+/*-----------------------------------------------------------
+ Step 5: Calculate Predicted EAD
+-----------------------------------------------------------*/
+data credit.ead_pred_final;
+   set ead_pred;
+   pred_ead = pred_ead_ratio * facility_limit;
+run;
+
+/*-----------------------------------------------------------
+ Step 6: Apply Credit Conversion Factor (CCF)
+-----------------------------------------------------------*/
+data credit.ead_ccf;
+   set credit.ead_pred_final;
+   if facility_type = "Revolving" then do;
+      if missing(ccf_used) then ccf = 0.5;  /* baseline assumption */
+      else ccf = ccf_used;
+      ead_pred_final = exposure + ccf * undrawn_amount;
+   end;
+   else ead_pred_final = pred_ead;
+run;
+
+/*-----------------------------------------------------------
+ Step 7: Correlation (Observed vs Predicted EAD)
+-----------------------------------------------------------*/
+proc corr data=credit.ead_ccf;
+   var ead_observed ead_pred_final;
+run;
+
+/*-----------------------------------------------------------
+ Step 8: Backtesting Portfolio Bias
+-----------------------------------------------------------*/
+proc means data=credit.ead_ccf mean;
+   var ead_observed ead_pred_final;
+   class portfolio_type;
+run;
+
+data bias_check;
+   set credit.ead_ccf end=last;
+   retain total_obs total_pred 0;
+   total_obs + ead_observed;
+   total_pred + ead_pred_final;
+   if last then do;
+      portfolio_bias = (total_pred - total_obs) / total_obs;
+      put "Portfolio Level Bias = " portfolio_bias percent8.2;
+   end;
+run;
+
+/*-----------------------------------------------------------
+ Step 9: Integration into IFRS-9 ECL
+-----------------------------------------------------------*/
+data credit.ecl_calc;
+   set credit.ead_ccf;
+   ecl = pd_estimate * lgd_estimate * ead_pred_final;
+run;
+
+proc means data=credit.ecl_calc sum mean;
+   var ecl;
+   class portfolio_type;
+run;
+
+/*-----------------------------------------------------------
+ Step 10: Graphical Diagnostics
+-----------------------------------------------------------*/
+proc sgplot data=credit.ead_ccf;
+   scatter x=ead_observed y=ead_pred_final / transparency=0.3;
+   lineparm x=0 y=0 slope=1 / lineattrs=(color=red thickness=2);
+   xaxis label="Observed EAD";
+   yaxis label="Predicted EAD";
+   title "Observed vs Predicted EAD with Line of Equality";
+run;
+
+Step 1 – Derive Empirical CCF from History
+/* Step 1: Calculate historical CCF using defaulted accounts */
+data credit.ccf_history;
+    set credit.ead_dev;
+    where default_flag = 1 and undrawn_amount > 0;
+
+    /* Drawdown ratio = (EAD at default – Current Exposure) / Undrawn */
+    ccf_empirical = (ead_observed - exposure) / undrawn_amount;
+
+    /* Boundaries: CCF between 0 and 1 */
+    if ccf_empirical < 0 then ccf_empirical = 0;
+    if ccf_empirical > 1 then ccf_empirical = 1;
+run;
+
+proc means data=credit.ccf_history mean std min p25 median p75 max;
+    class portfolio_type contract_type;
+    var ccf_empirical;
+    title "Empirical CCF Distribution by Portfolio & Contract Type";
+run;
+
+Step 2 – Build Predictive Model for CCF
+/* Step 2: Regression/Logistic model for predicting CCF */
+proc reg data=credit.ccf_history outest=ccf_model;
+    model ccf_empirical = utilization_change_3m
+                          installment_to_limit_ratio
+                          risk_grade_current
+                          secured_flag
+                          portfolio_type;
+    output out=ccf_pred p=ccf_pred;
+run;
+
+/* Cap predicted CCF between 0–1 */
+data credit.ccf_pred_final;
+    set ccf_pred;
+    if ccf_pred < 0 then ccf_pred = 0;
+    if ccf_pred > 1 then ccf_pred = 1;
+run;
+Step 3 – Apply CCF to Non-Defaulted Accounts
+/* Step 3: Apply predicted/empirical CCF to current portfolio */
+data credit.ead_ccf;
+    set credit.ead_pred_final;
+    if facility_type = "Revolving" then do;
+        /* Use predicted if available, else fallback to empirical mean */
+        if missing(ccf_pred) then ccf_final = 0.5;  /* Basel floor */
+        else ccf_final = ccf_pred;
+
+        ead_pred_final = exposure + ccf_final * undrawn_amount;
+    end;
+    else ead_pred_final = pred_ead;  /* term loans = full disbursed */
+run;
+
+Step 4 – Portfolio Monitoring
+/* Step 4: Portfolio-level summaries after CCF */
+proc means data=credit.ead_ccf mean sum;
+    class portfolio_type contract_type;
+    var ead_observed ead_pred_final ccf_final;
+    title "Observed vs Predicted EAD After CCF Application";
+run;
+
+proc sgplot data=credit.ead_ccf;
+    scatter x=ead_observed y=ead_pred_final / transparency=0.3;
+    lineparm x=0 y=0 slope=1 / lineattrs=(color=red thickness=2);
+    title "Observed vs Predicted EAD with CCF Adjustment";
+run;
+
+/* Add dummy contract_id to PD data */
+data credit.pd_stage4_fixed;
+    set credit.pd_base_stage4;
+    contract_id = _N_;
+run;
+
+/* Add dummy contract_id to LGD data */
+data credit.lgd_fixed;
+    set credit.lgd_dev3;
+    contract_id = _N_;
+run;
+
+/* Add dummy contract_id to EAD data */
+data credit.ead_fixed;
+    set credit.ead_pred_final;
+    contract_id = _N_;
+run;
+This guarantees all three datasets have a column called CONTRACT_ID for joining.
+Step 2 – Integrate PD, LGD and EAD
+With the dummy key in place we can now INNER JOIN the three datasets.
+This keeps only those rows that exist in all three tables.
+proc sql;
+    create table credit.ecl_engine as
+    select
+        a.cust_id,
+        a.contract_id,
+        a.pd_estimate as pd_final,
+        b.pred_lgd    as lgd_final,
+        c.pred_ead    as ead_final,
+        a.contract_type,
+        a.portfolio_type,
+        /* Compute contract-level ECL */
+        (a.pd_estimate * b.pred_lgd * c.pred_ead) as ecl_amount format=14.2
+    from credit.pd_stage4_fixed a
+    inner join credit.lgd_fixed b
+        on a.contract_id = b.contract_id
+    inner join credit.ead_fixed c
+        on a.contract_id = c.contract_id;
+quit;
+
+Step 3 – Summarise ECL by Portfolio and Product
+Once the contract level ECL is computed we can summarise it by portfolio_type and contract_type.
+proc means data=credit.ecl_engine mean sum stddev min p25 median p75 max;
+    class portfolio_type contract_type;
+    var ecl_amount;
+run;
+
+data credit.ecl_staging;
+    set credit.ecl_engine_final;
+
+    /* Assign stage based on portfolio type and DPD values (example logic) */
+    if max(dpd_m1, dpd_m2, dpd_m3) > 90 then stage = 3;
+    else if max(dpd_m1, dpd_m2, dpd_m3) > 30 then stage = 2;
+    else stage = 1;
+
+    /* Provision logic based on stage */
+    if stage = 1 then ecl_provision = pd_final * lgd_final * ead_final;
+    else if stage in (2, 3) then ecl_provision = pd_final * lgd_final * ead_final; /* Replace PD with lifetime PD if available */
+run;
+
+Step 2 – Iteratively Stress PD
+data reverse_stress;
+    set credit.ecl_engine_final;
+    do stress_factor = 1.0 to 2.0 by 0.05;  /* test 0% to +100% PD increase */
+        pd_stressed = min(pd_final * stress_factor, 1);
+        ecl_stressed = pd_stressed * lgd_final * ead_final;
+        output;
+    end;
+run;
+Step 3 – Aggregate at Portfolio Level
+proc means data=reverse_stress sum nway;
+    class stress_factor;
+    var ecl_stressed;
+    output out=reverse_summary sum=total_ecl;
+run;
+Step 4 – Identify Breakpoint
+data breach_point;
+    set reverse_summary;
+    if total_ecl > &capital_buffer then flag="BREACH";
+run;
+
+SAS Code
+
+Application, Behavioral, and Collection Scorecards with Scaling
+/* ===========================================================
+   Global Setup
+   =========================================================== */
+options validvarname=any validmemname=extend;
+
+/* Example base datasets for demonstration (replace with your own) */
+data application_base;
+    do id=1 to 2000;
+        bureau_score = 600 + ceil(ranuni(1234)*200);
+        ltv          = 50 + ceil(ranuni(1234)*50);
+        income       = 2000 + ceil(ranuni(1234)*8000);
+        default_flag = (ranuni(1234) < 0.08); /* ~8% default */
+        output;
+    end;
+run;
+
+data behavioral_base;
+    do id=1 to 2000;
+        dpd_avg        = ceil(ranuni(1234)*30);
+        util_ratio     = ranuni(1234);
+        tenure_months  = ceil(ranuni(1234)*120);
+        default_flag   = (ranuni(1234) < 0.10);
+        output;
+    end;
+run;
+
+data collection_base;
+    do id=1 to 2000;
+        dpd_max      = ceil(ranuni(1234)*90);
+        ptp_flag     = (ranuni(1234) < 0.3);
+        bounce_count = ceil(ranuni(1234)*5);
+        default_flag = (ranuni(1234) < 0.15);
+        output;
+    end;
+run;
+
+/* ===========================================================
+   Score Scaling Parameters
+   =========================================================== */
+%let BaseScore = 650;
+%let BaseOdds  = 100;
+%let PDO       = 50;
+
+%let FACTOR = %sysevalf(&PDO. / %sysfunc(log(2)));
+%let OFFSET = %sysevalf(&BaseScore. + &FACTOR. * %sysfunc(log(&BaseOdds.)));
+
+/* ===========================================================
+   Macro for Scorecard Building
+   =========================================================== */
+%macro build_scorecard(base, vars, modelname, outscore, title);
+
+    /* 1. Split into Train/Test */
+    proc surveyselect data=&base out=split samprate=0.7 seed=2025 outall;
+    run;
+
+    data train test;
+        set split;
+        if selected then output train;
+        else output test;
+    run;
+
+    /* 2. Logistic Model */
+    proc logistic data=train descending outmodel=&modelname;
+        model default_flag = &vars;
+    run;
+
+    /* 3. Score Test Sample */
+    proc logistic inmodel=&modelname;
+        score data=test out=&outscore;
+    run;
+
+    /* 4. Apply Scaling + Risk Banding */
+    data &outscore;
+        set &outscore;
+        length risk_band $12;
+        odds  = (1-P_1)/P_1;
+        score = &OFFSET. - (&FACTOR. * log(odds));
+
+        if      score >= 700 then risk_band = "Low Risk";
+        else if score >= 600 then risk_band = "Medium Risk";
+        else                      risk_band = "High Risk";
+    run;
+
+    /* 5. Risk Band Distribution Table */
+    title "&title - Risk Distribution";
+    proc freq data=&outscore;
+        tables risk_band / nocum;
+    run;
+    title;
+
+    /* 6. Summary by Risk Band */
+    proc sql;
+        create table &outscore._summary as
+        select risk_band,
+               count(*) as total_customers,
+               mean(score) as avg_score format=8.2,
+               mean(P_1) as avg_pd format=8.4
+        from &outscore
+        group by risk_band;
+    quit;
+
+    title "&title - Summary Table";
+    proc print data=&outscore._summary noobs; run;
+    title;
+
+%mend;
+
+/* ===========================================================
+   A) Application Scorecard
+   =========================================================== */
+%build_scorecard(application_base,
+                 bureau_score ltv income,
+                 app_model, app_scored,
+                 Application Scorecard);
+
+/* ===========================================================
+   B) Behavioral Scorecard
+   =========================================================== */
+%build_scorecard(behavioral_base,
+                 dpd_avg util_ratio tenure_months,
+                 beh_model, beh_scored,
+                 Behavioral Scorecard);
+
+/* ===========================================================
+   C) Collection Scorecard
+   =========================================================== */
+%build_scorecard(collection_base,
+                 dpd_max ptp_flag bounce_count,
+                 coll_model, coll_scored,
+                 Collection Scorecard);
+
+proc rank data=app_scored groups=10 out=deciles;
+    var score;
+    ranks decile;
+run;
+
+proc sql;
+    create table calibration as
+    select decile,
+           mean(P_1) as avg_pred_pd,
+           mean(l_default_flag) as actual_pd
+    from deciles
+    group by decile;
+quit;
+
+proc print data=calibration;
+    title "Calibration Test – Application Scorecard";
+run;
+
+SAS Code Example:
+/* PSI calculation macro */
+%macro psi(dev_data=, new_data=, var=, buckets=10);
+    proc rank data=&dev_data groups=&buckets out=dev_r;
+        var &var;
+        ranks bucket;
+    run;
+
+    proc rank data=&new_data groups=&buckets out=new_r;
+        var &var;
+        ranks bucket;
+    run;
+
+    proc sql;
+        create table psi as
+        select a.bucket,
+               count(*)/ (select count(*) from dev_r) as dev_pct,
+               b.new_pct,
+               (calculated dev_pct - new_pct)*log(calculated dev_pct/new_pct) as psi_value
+        from (
+            select bucket, count(*) as cnt, 
+                   calculated cnt / (select count(*) from dev_r) as dev_pct
+            from dev_r group by bucket
+        ) a
+        inner join (
+            select bucket, count(*) as cnt, 
+                   calculated cnt / (select count(*) from new_r) as new_pct
+            from new_r group by bucket
+        ) b
+        on a.bucket=b.bucket;
+    quit;
+%mend;
+
